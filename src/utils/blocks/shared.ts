@@ -4,6 +4,27 @@ import { type DatabaseType } from '../db.js'
 import { mokelayError, type MokelayErrorCode } from '../mokelay-error.js'
 import { conditionSchema, type OrchestrationCondition } from '../orchestration-schema.js'
 
+/** Literal, case-insensitive prefix matching in both supported SQL dialects.
+ * An explicit escape character prevents %, _ and backslash from widening a
+ * caller-supplied prefix into a SQL pattern. Values remain bound parameters.
+ */
+export function startsWithSql(column: SQL, value: unknown): SQL {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw mokelayError('BLOCK_INVALID_CONDITION_VALUE', 'STARTSWITH 条件需要非空字符串。', 400)
+  }
+  const pattern = value.replace(/[!%_]/g, character => '!' + character) + '%'
+  return sql`LOWER(${column}) LIKE LOWER(${pattern}) ESCAPE '!'`
+}
+
+/** Literal substring matching; unlike LIKE, caller wildcards remain text. */
+export function containsSql(column: SQL, value: unknown): SQL {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw mokelayError('BLOCK_INVALID_CONDITION_VALUE', 'CONTAINS 条件需要非空字符串。', 400)
+  }
+  const pattern = '%' + value.replace(/[!%_]/g, character => '!' + character) + '%'
+  return sql`LOWER(${column}) LIKE LOWER(${pattern}) ESCAPE '!'`
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -77,13 +98,17 @@ export function buildConditionSql(condition: OrchestrationCondition): SQL | unde
     return sql.join(parts, condition.groupType === 'AND' ? sql` AND ` : sql` OR `)
   }
 
-  if (condition.optional === true && isEmptyOptionalConditionValue(condition.fieldValue)) {
+  if (condition.optional === true && !['ISNULL', 'NOTNULL'].includes(condition.conditionType) && isEmptyOptionalConditionValue(condition.fieldValue)) {
     return undefined
   }
 
   const column = identifierSql(condition.fieldName, 'fieldName', 'BLOCK_INVALID_CONDITIONS')
 
   switch (condition.conditionType) {
+    case 'ISNULL':
+      return sql`${column} IS NULL`
+    case 'NOTNULL':
+      return sql`${column} IS NOT NULL`
     case 'EQ':
       return sql`${column} = ${condition.fieldValue}`
     case 'NEQ':
@@ -96,6 +121,10 @@ export function buildConditionSql(condition: OrchestrationCondition): SQL | unde
       return sql`${column} < ${condition.fieldValue}`
     case 'LE':
       return sql`${column} <= ${condition.fieldValue}`
+    case 'STARTSWITH':
+      return startsWithSql(column, condition.fieldValue)
+    case 'CONTAINS':
+      return containsSql(column, condition.fieldValue)
     case 'LIKE':
       return sql`LOWER(${column}) LIKE LOWER(${`%${String(condition.fieldValue)}%`})`
     case 'IN':
@@ -127,6 +156,14 @@ export function buildWhereSql(conditions: OrchestrationCondition[]) {
   }
 
   return sql.join(parts, sql` AND `)
+}
+
+export function requireWriteWhere(conditions: OrchestrationCondition[]) {
+  const where = buildWhereSql(conditions)
+  if (!where) {
+    throw mokelayError('BLOCK_WRITE_UNSCOPED', '写入必须包含至少一个有效过滤条件。', 400)
+  }
+  return where
 }
 
 export function getPositiveInteger(value: unknown, name: string, defaultValue: number, errorCode: MokelayErrorCode) {
@@ -220,6 +257,7 @@ export function getCreateIdField(value: unknown) {
 }
 
 export function fieldValueSql(value: unknown, databaseType: DatabaseType) {
+  if (value instanceof Uint8Array) return sql`${Buffer.from(value)}`
   if (!Array.isArray(value) && !isRecord(value)) {
     return sql`${value}`
   }
@@ -262,7 +300,17 @@ export function isDuplicateRecordError(error: unknown) {
     || error.errno === 1062
 }
 
-export function orderBySql(value: unknown) {
+/** Explicit null placement is dialect-independent; absence preserves legacy order.
+ * Only validated direction/null constants reach sql.raw, never user SQL. */
+export function nullOrderedFieldSql(column: ReturnType<typeof identifierSql>, direction: 'ASC' | 'DESC', nulls: unknown, databaseType?: DatabaseType) {
+  if (nulls === undefined) return sql`${column} ${sql.raw(direction)}`
+  if (nulls !== 'first' && nulls !== 'last') throw mokelayError('BLOCK_INVALID_ORDER_BY_DIRECTION', 'orderBy.nulls 只能是 first 或 last。', 400)
+  const type = requireDatabaseType(databaseType)
+  if (type === 'postgres') return sql`${column} ${sql.raw(direction)} NULLS ${sql.raw(nulls === 'first' ? 'FIRST' : 'LAST')}`
+  return sql`(${column} IS NULL) ${sql.raw(nulls === 'first' ? 'DESC' : 'ASC')}, ${column} ${sql.raw(direction)}`
+}
+
+export function orderBySql(value: unknown, databaseType?: DatabaseType) {
   if (value === undefined) {
     return undefined
   }
@@ -282,7 +330,7 @@ export function orderBySql(value: unknown) {
       throw mokelayError('BLOCK_INVALID_ORDER_BY_DIRECTION', 'orderBy.direction 只能是 ASC 或 DESC。', 400)
     }
 
-    return sql`${identifierSql(item.fieldName, 'orderBy.fieldName', 'BLOCK_INVALID_ORDER_BY_FIELD')} ${sql.raw(direction)}`
+    return nullOrderedFieldSql(identifierSql(item.fieldName, 'orderBy.fieldName', 'BLOCK_INVALID_ORDER_BY_FIELD'), direction, item.nulls, databaseType)
   })
 
   return orders.length > 0 ? sql.join(orders, sql`, `) : undefined

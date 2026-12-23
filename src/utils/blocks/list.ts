@@ -1,4 +1,7 @@
+import { mysqlConditions } from './mysql-values.js'
 import { sql } from 'drizzle-orm'
+import { z } from 'zod'
+import { mokelayError } from '../mokelay-error.js'
 import { type BlockExecutor } from '../orchestration-schema.js'
 import {
   buildWhereSql,
@@ -8,6 +11,8 @@ import {
   orderBySql,
   requireDatabaseType,
 } from './shared.js'
+
+export const listInputs = z.object({ limit: z.number().int().min(1).max(10000).optional() }).passthrough()
 
 /**
  * @serverBlockDoc
@@ -22,7 +27,8 @@ import {
  *     { "key": "table", "type": "string", "required": true, "description": "数据库表名，支持 schema.table。" },
  *     { "key": "fields", "type": "string[]", "required": true, "description": "需要返回的字段列表。" },
  *     { "key": "conditions", "type": "OrchestrationCondition[]", "required": false, "description": "可选过滤条件。" },
- *     { "key": "orderBy", "type": "OrderBy[]", "required": false, "description": "可选排序配置。" }
+ *     { "key": "orderBy", "type": "OrderBy[]", "required": false, "description": "每项可显式配置 nulls:first|last；省略保留数据库默认。可选排序配置。" },
+ *     { "key": "limit", "type": "number", "required": false, "description": "可选行数上限，1–10000 的整数；数据库 LIMIT，不执行总数查询。省略保持既有无上限语义。" }
  *   ],
  *   "outputs": [
  *     { "key": "datas", "type": "Record<string, unknown>[]", "description": "查询结果 rows 数组。" }
@@ -46,16 +52,20 @@ export const executeListBlock: BlockExecutor = async ({ inputs, executeSql, data
 
   const table = identifierSql(inputs.table, 'table', 'BLOCK_INVALID_TABLE')
   const fields = getFields(inputs.fields)
-  const conditions = getConditions(inputs.conditions)
+  const conditions = databaseType === 'mysql' ? await mysqlConditions(getConditions(inputs.conditions), inputs, executeSql) : getConditions(inputs.conditions)
   const where = buildWhereSql(conditions)
-  const orderBy = orderBySql(inputs.orderBy)
+  const orderBy = orderBySql(inputs.orderBy, databaseType)
+  const limit = inputs.limit
+  if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 10000)) {
+    throw mokelayError('BLOCK_INVALID_FIELDS', 'limit 必须为 1–10000 的整数。', 400)
+  }
   const selectedFields = sql.join(fields.map((field) => identifierSql(field, 'fields', 'BLOCK_INVALID_FIELDS')), sql`, `)
   const baseQuery = sql`FROM ${table}`
   const dataQuery = where
     ? sql`SELECT ${selectedFields} ${baseQuery} WHERE ${where}`
     : sql`SELECT ${selectedFields} ${baseQuery}`
   const orderedDataQuery = orderBy ? sql`${dataQuery} ORDER BY ${orderBy}` : dataQuery
-  const dataResult = await executeSql(orderedDataQuery)
+  const dataResult = await executeSql(limit === undefined ? orderedDataQuery : sql`${orderedDataQuery} LIMIT ${limit}`)
 
   return {
     datas: dataResult.rows,

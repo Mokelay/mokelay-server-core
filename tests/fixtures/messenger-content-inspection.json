@@ -1,0 +1,109 @@
+{
+  "idKey": "node_id",
+  "typeKey": "type",
+  "types": {
+    "paragraph": {},
+    "list": {},
+    "quote": {},
+    "stack": {},
+    "columns": {},
+    "gallery": {},
+    "divider": {},
+    "text": {
+      "textKeys": [
+        "text"
+      ]
+    },
+    "code": {
+      "textKeys": [
+        "text"
+      ]
+    },
+    "link": {
+      "textKeys": [
+        "label"
+      ],
+      "urlKeys": [
+        "url"
+      ]
+    },
+    "link_preview": {
+      "textKeys": [
+        "label"
+      ],
+      "urlKeys": [
+        "url"
+      ],
+      "visible": true
+    },
+    "mention": {
+      "visible": true
+    },
+    "emoji": {
+      "visible": true
+    },
+    "resource_card": {
+      "visible": true
+    },
+    "image": {
+      "textKeys": [
+        "alt",
+        "caption"
+      ],
+      "visible": true
+    },
+    "video": {
+      "textKeys": [
+        "alt",
+        "caption"
+      ],
+      "visible": true
+    },
+    "file": {
+      "textKeys": [
+        "alt",
+        "caption"
+      ],
+      "visible": true
+    }
+  },
+  "maxNodes": 1000,
+  "maxDepth": 8,
+  "maxBytes": 131072,
+  "maxTextCodepoints": 10000,
+  "collections": {
+    "media": {
+      "types": [
+        "image",
+        "video",
+        "file"
+      ],
+      "fields": {
+        "node_id": "node_id",
+        "kind": "type",
+        "attachment_id": "attachment_id"
+      },
+      "maxItems": 10
+    },
+    "mentions": {
+      "types": [
+        "mention"
+      ],
+      "fields": {
+        "node_id": "node_id",
+        "tenant_id": "tenant_id",
+        "member_id": "member_id"
+      }
+    },
+    "resources": {
+      "types": [
+        "resource_card"
+      ],
+      "fields": {
+        "node_id": "node_id",
+        "provider": "provider",
+        "resource": "resource"
+      }
+    }
+  }
+}

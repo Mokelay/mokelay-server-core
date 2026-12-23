@@ -24,6 +24,7 @@ async function startServer(handler: ReturnType<typeof createMokelayOrchestration
 
 async function requestApi(rawApiJson: unknown, query = '') {
   const handler = createMokelayOrchestrationHandler({
+    authorizeDebug: () => true,
     loadApiJson: async () => rawApiJson,
     blockDefinitions: {
       echoBlock: {

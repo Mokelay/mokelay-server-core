@@ -1,11 +1,14 @@
 import { createError } from 'h3'
-import { type SQL } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
+import type { ExecutionContext } from './execution-context.js'
+import { assertExecutionActive } from './execution-context.js'
 import { MySqlDialect } from 'drizzle-orm/mysql-core'
 import { drizzle as drizzleMysql, type MySql2Database } from 'drizzle-orm/mysql2'
 import { drizzle as drizzlePostgres, type PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { createPool, type Pool, type ResultSetHeader } from 'mysql2/promise'
 import postgres from 'postgres'
 import { mokelayError } from './mokelay-error.js'
+import { mapMysqlSchemas, mysqlContextResetSql, mysqlRuntimePolicy } from './mysql-runtime.js'
 
 export type DatabaseType = 'postgres' | 'mysql'
 
@@ -40,6 +43,8 @@ export type TransactionOptions = {
   isolationLevel?: TransactionIsolationLevel
   /** Number of retries after the first attempt for serialization/deadlock failures. */
   retries?: number
+  context?: ExecutionContext
+  rls?: boolean
 }
 
 export type TransactionSqlExecutor = <T extends Record<string, unknown> = Record<string, unknown>>(
@@ -75,11 +80,25 @@ function createPostgresClient(databaseUrl: string) {
   })
 }
 
-function createMysqlClient(databaseUrl: string) {
+function createMysqlClient(databaseUrl: string, datasource: string) {
   return createPool({
     uri: databaseUrl,
     waitForConnections: true,
     connectionLimit: 5,
+    ...(mysqlRuntimePolicy(datasource) ? {
+      supportBigNumbers: true, bigNumberStrings: true, timezone: 'Z',
+      typeCast: (field: import('mysql2').Field, next: () => unknown) => {
+        if (field.type === 'TINY' && field.length === 1) {
+          const value = field.string(); return value === null ? null : value === '1'
+        }
+        // DATE is a civil date, not a UTC instant; preserve it across host timezones.
+        if (field.type === 'DATE') return field.string()
+        if (field.type === 'DATETIME' || field.type === 'TIMESTAMP') {
+          const value = field.string(); return value === null ? null : value.replace(' ', 'T') + 'Z'
+        }
+        return next()
+      },
+    } : {}),
   })
 }
 
@@ -93,8 +112,8 @@ function createPostgresDatabaseConnection(databaseUrl: string): PostgresDatabase
   }
 }
 
-function createMysqlDatabaseConnection(databaseUrl: string): MysqlDatabaseConnection {
-  const client = createMysqlClient(databaseUrl)
+function createMysqlDatabaseConnection(databaseUrl: string, datasource: string): MysqlDatabaseConnection {
+  const client = createMysqlClient(databaseUrl, datasource)
 
   return {
     databaseType: 'mysql',
@@ -137,12 +156,12 @@ export function detectDatabaseType(databaseUrl: string): DatabaseType {
   )
 }
 
-function createDatabaseConnection(databaseUrl: string): DatabaseConnection {
+function createDatabaseConnection(databaseUrl: string, datasource: string): DatabaseConnection {
   const databaseType = detectDatabaseType(databaseUrl)
 
   return databaseType === 'postgres'
     ? createPostgresDatabaseConnection(databaseUrl)
-    : createMysqlDatabaseConnection(databaseUrl)
+    : createMysqlDatabaseConnection(databaseUrl, datasource)
 }
 
 export function normalizeDatasourceName(datasource: unknown) {
@@ -256,7 +275,7 @@ export function useDatasourceConnection(datasource: string) {
   let connection = connections.get(cacheKey)
 
   if (!connection) {
-    connection = createDatabaseConnection(databaseUrl)
+    connection = createDatabaseConnection(databaseUrl, datasource)
     connections.set(cacheKey, connection)
   }
 
@@ -307,7 +326,8 @@ export async function executeDatasourceSql<T extends Record<string, unknown> = R
   }
 
   const builtQuery = connection.dialect.sqlToQuery(query)
-  const [result] = await connection.client.query(builtQuery.sql, builtQuery.params as any[])
+  if (mysqlRuntimePolicy(datasource)) throw mokelayError('TRANSACTION_REQUIRED', '受限 MySQL 数据源必须在可信上下文事务内执行。', 403)
+  const [result] = await connection.client.query(mapMysqlSchemas(builtQuery.sql, datasource), builtQuery.params as any[])
 
   if (Array.isArray(result)) {
     return {
@@ -362,6 +382,7 @@ async function executePostgresTransaction<T>(
   connection: PostgresDatabaseConnection,
   callback: (executeSql: TransactionSqlExecutor) => Promise<T>,
   isolationLevel: string,
+  options: TransactionOptions,
 ) {
   return await connection.db.transaction(async (transactionDb) => {
     const executeSql: TransactionSqlExecutor = async <Row extends Record<string, unknown>>(query: SQL) => {
@@ -372,6 +393,7 @@ async function executePostgresTransaction<T>(
       }
     }
 
+    await initializeTransactionContext(executeSql, options)
     return await callback(executeSql)
   }, {
     isolationLevel: isolationLevel.toLowerCase() as TransactionIsolationLevel,
@@ -382,18 +404,32 @@ async function executeMysqlTransaction<T>(
   connection: MysqlDatabaseConnection,
   callback: (executeSql: TransactionSqlExecutor) => Promise<T>,
   isolationLevel: string,
+  options: TransactionOptions,
+  datasource: string,
 ) {
   const client = await connection.client.getConnection()
+  let reusable = true
 
   try {
+    if (mysqlRuntimePolicy(datasource)) {
+      await client.query(mysqlContextResetSql)
+      await client.query("SET time_zone='+00:00'")
+    }
     await client.query(`SET TRANSACTION ISOLATION LEVEL ${isolationLevel}`)
     await client.beginTransaction()
 
     const executeSql: TransactionSqlExecutor = async <Row extends Record<string, unknown>>(query: SQL) => {
+      if (options.context) assertExecutionActive(options.context)
       const builtQuery = connection.dialect.sqlToQuery(query)
-      const [result] = await client.query(builtQuery.sql, builtQuery.params as any[])
+      const timeout = options.context?.deadline === undefined ? undefined : Math.max(1, options.context.deadline - Date.now())
+      const [result] = await client.query({ sql: mapMysqlSchemas(builtQuery.sql, datasource), ...(timeout === undefined ? {} : { timeout }) }, builtQuery.params as any[])
 
       if (Array.isArray(result)) {
+        const sets = result.filter(Array.isArray)
+        if (sets.length) {
+          if (sets.length !== 1) throw mokelayError('BLOCK_SQL_UNSUPPORTED', '受控数据库过程必须返回一个结果集。', 500)
+          return { databaseType: 'mysql', rows: sets[0] as Row[] }
+        }
         return { databaseType: 'mysql', rows: result as Row[] }
       }
 
@@ -405,7 +441,9 @@ async function executeMysqlTransaction<T>(
       }
     }
 
+    await initializeTransactionContext(executeSql, options, datasource)
     const value = await callback(executeSql)
+    if (options.context) assertExecutionActive(options.context)
     await client.commit()
     return value
   } catch (error) {
@@ -416,7 +454,11 @@ async function executeMysqlTransaction<T>(
     }
     throw error
   } finally {
-    client.release()
+    if (mysqlRuntimePolicy(datasource)) {
+      try { await client.query(mysqlContextResetSql) }
+      catch { reusable = false; client.destroy() }
+    }
+    if (reusable) client.release()
   }
 }
 
@@ -432,14 +474,59 @@ export async function executeDatasourceTransaction<T>(
   const connection = useDatasourceConnection(datasource)
   const isolationLevel = normalizeIsolationLevel(options.isolationLevel)
   const retries = normalizeTransactionRetries(options.retries)
+  if (connection.databaseType === 'mysql' && options.rls && !mysqlRuntimePolicy(datasource)) {
+    throw mokelayError('BLOCK_SQL_UNSUPPORTED', 'MySQL 行隔离需要宿主安装受限视图和可信上下文适配。', 400)
+  }
+  if (connection.databaseType === 'mysql' && mysqlRuntimePolicy(datasource) && !options.rls) {
+    throw mokelayError('RUNTIME_CONTEXT_INVALID', '受限 MySQL 数据源不能关闭可信上下文隔离。', 403)
+  }
 
   for (let attempt = 0; ; attempt += 1) {
     try {
+      if (options.context) assertExecutionActive(options.context)
       return connection.databaseType === 'postgres'
-        ? await executePostgresTransaction(connection, callback, isolationLevel)
-        : await executeMysqlTransaction(connection, callback, isolationLevel)
+        ? await executePostgresTransaction(connection, callback, isolationLevel, options)
+        : await executeMysqlTransaction(connection, callback, isolationLevel, options, datasource)
     } catch (error) {
       if (attempt >= retries || !isRetryableTransactionError(error)) throw error
     }
+  }
+}
+
+/** SET LOCAL equivalents, bound values, on the same physical transaction connection. */
+export async function initializeTransactionContext(executeSql: TransactionSqlExecutor, options: TransactionOptions, datasource?: string) {
+  const context = options.context
+  const mysql = datasource !== undefined && datasourceDatabaseType(datasource) === 'mysql'
+  if (options.rls && !context?.principal && !context?.databaseScope) {
+    throw mokelayError('RUNTIME_CONTEXT_INVALID', 'RLS 事务缺少可信身份或启动范围。', 403)
+  }
+  if (options.rls) {
+    const principal = context?.principal
+    const settings: Record<string, string> = {
+      'app.tenant_id': context?.databaseScope?.subject?.tenantId ?? principal?.tenantId ?? context?.databaseScope?.routingTenantId ?? '',
+      'app.member_id': context?.databaseScope?.subject?.memberId ?? principal?.memberId ?? '',
+      'app.member_public_id': context?.databaseScope?.subject ? '' : principal?.memberPublicId ?? '',
+      // Original host principal only: a scoped subject never acquires a session.
+      'app.account_id': principal?.accountId ?? '',
+      'app.session_id': principal?.sessionId ?? '',
+      'app.data_scope': context?.databaseScope?.subject?.partition ?? '',
+      'app.auth_flow_scope': context?.databaseScope?.authFlow ?? '',
+      'app.worker_scope': context?.databaseScope?.worker ? '1' : '',
+      'app.service_scope': context?.databaseScope?.service ?? '',
+      'app.staff_scope': context?.databaseScope?.staff ?? '',
+      'app.operator_scope': context?.databaseScope?.operator ?? '',
+    }
+    if (mysql) {
+      if (!mysqlRuntimePolicy(datasource!)) throw mokelayError('RUNTIME_CONTEXT_INVALID', 'MySQL 缺少宿主隔离配置。', 403)
+      for (const [name, value] of Object.entries(settings)) await executeSql(sql`SET ${sql.raw('@mokelay_' + name.replace('.', '_'))}=${value}`)
+    } else {
+      for (const [name, value] of Object.entries(settings)) await executeSql(sql`SELECT set_config(${name}, ${value}, true)`)
+    }
+  }
+  if (!mysql && context?.deadline !== undefined) {
+    assertExecutionActive(context)
+    const remaining = Math.max(1, Math.floor(context.deadline - Date.now()))
+    await executeSql(sql`SELECT set_config('statement_timeout', ${String(remaining)}, true)`)
+    await executeSql(sql`SELECT set_config('lock_timeout', ${String(Math.min(remaining, 5000))}, true)`)
   }
 }

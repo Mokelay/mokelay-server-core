@@ -1,3 +1,4 @@
+import { mysqlConditions } from './mysql-values.js'
 import { sql } from 'drizzle-orm'
 import { mokelayError } from '../mokelay-error.js'
 import { type BlockExecutor } from '../orchestration-schema.js'
@@ -6,6 +7,7 @@ import {
   getConditions,
   getFields,
   identifierSql,
+  orderBySql,
   requireDatabaseType,
 } from './shared.js'
 
@@ -22,6 +24,7 @@ import {
  *     { "key": "table", "type": "string", "required": true, "description": "数据库表名，支持 schema.table。" },
  *     { "key": "fields", "type": "string[]", "required": true, "description": "需要返回的字段列表。" },
  *     { "key": "conditions", "type": "OrchestrationCondition[]", "required": false, "description": "可选过滤条件。" },
+ *     { "key": "orderBy", "type": "OrderBy[]", "required": false, "description": "每项可显式配置 nulls:first|last；省略保留数据库默认。复合排序；用于确定首条记录。" },
  *     { "key": "lock", "type": "share|update", "required": false, "description": "在 Fragment 事务中持有共享锁或排他锁直到事务结束。" }
  *   ],
  *   "outputs": [
@@ -46,12 +49,15 @@ export const executeReadBlock: BlockExecutor = async ({ inputs, executeSql, data
 
   const table = identifierSql(inputs.table, 'table', 'BLOCK_INVALID_TABLE')
   const fields = getFields(inputs.fields)
-  const conditions = getConditions(inputs.conditions)
+  const conditions = databaseType === 'mysql' ? await mysqlConditions(getConditions(inputs.conditions), inputs, executeSql) : getConditions(inputs.conditions)
   const where = buildWhereSql(conditions)
   const selectedFields = sql.join(fields.map((field) => identifierSql(field, 'fields', 'BLOCK_INVALID_FIELDS')), sql`, `)
   const query = where
-    ? sql`SELECT ${selectedFields} FROM ${table} WHERE ${where} LIMIT 1`
-    : sql`SELECT ${selectedFields} FROM ${table} LIMIT 1`
+    ? sql`SELECT ${selectedFields} FROM ${table} WHERE ${where}`
+    : sql`SELECT ${selectedFields} FROM ${table}`
+  const order = orderBySql(inputs.orderBy, databaseType)
+  if (order) query.append(sql` ORDER BY ${order}`)
+  query.append(sql` LIMIT 1`)
   if (inputs.lock !== undefined) {
     if (!inTransaction || (inputs.lock !== 'share' && inputs.lock !== 'update')) {
       throw mokelayError('BLOCK_SQL_UNSUPPORTED', 'read.lock 需要 Fragment 事务，取值为 share 或 update。', 400)

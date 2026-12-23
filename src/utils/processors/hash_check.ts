@@ -1,5 +1,5 @@
 import { verifyPassword } from '../password.js'
-import { getSingleParam, processorValidationError, type ProcessorExecutor } from './shared.js'
+import { processorValidationError, type ProcessorExecutor } from './shared.js'
 
 /**
  * @serverProcessorDoc
@@ -8,7 +8,7 @@ import { getSingleParam, processorValidationError, type ProcessorExecutor } from
  *   "functionName": "hash_check",
  *   "displayName": "校验密码 Hash",
  *   "category": "security",
- *   "description": "验证当前值代表的密码 hash 是否匹配明文密码参数。",
+ *   "description": "验证已存储的 scrypt 或 Argon2id PHC；成本和长度先验检查。默认成功返回原 hash、不匹配抛出；第二参数 test 返回布尔值。密码按原字节验证。",
  *   "inputs": [
  *     {
  *       "key": "value",
@@ -29,13 +29,19 @@ import { getSingleParam, processorValidationError, type ProcessorExecutor } from
  *       "type": "string",
  *       "required": true,
  *       "description": "唯一参数，用户提交的明文密码。"
+ *     },
+ *     {
+ *       "key": "mode",
+ *       "type": "string",
+ *       "required": false,
+ *       "description": "可选 test，返回匹配布尔值，便于 DSL 持久记录失败次数。"
  *     }
  *   ],
  *   "outputs": [
  *     {
  *       "key": "value",
- *       "type": "string",
- *       "description": "验证通过时返回原 hash。"
+ *       "type": "string|boolean",
+ *       "description": "默认成功返回原 hash；test 模式返回匹配布尔值。"
  *     }
  *   ],
  *   "errors": [
@@ -92,16 +98,11 @@ import { getSingleParam, processorValidationError, type ProcessorExecutor } from
  *   ]
  * }
  */
-export const hashCheckProcessor: ProcessorExecutor = async ({ value, params, label }) => {
-  const plainPassword = getSingleParam('hash_check', params)
-
-  if (typeof value !== 'string' || typeof plainPassword !== 'string') {
-    processorValidationError('hash_check', label, '必须使用字符串 hash 和明文密码。')
-  }
-
-  if (!(await verifyPassword(value, plainPassword))) {
-    processorValidationError('hash_check', label, 'hash 校验不通过。')
-  }
-
+export const hashCheckProcessor: ProcessorExecutor = async ({ value, params, label, execution }) => {
+  const [plainPassword, mode] = params
+  if(params.length<1 || params.length>2 || (mode!==undefined&&mode!=='test') || typeof value!=='string' || typeof plainPassword!=='string') processorValidationError('hash_check',label,'需要字符串 hash、明文密码和可选 test 模式。')
+  const matches = await verifyPassword(value, plainPassword, execution)
+  if(mode==='test')return matches
+  if(!matches)processorValidationError('hash_check',label,'hash 校验不通过。')
   return value
 }

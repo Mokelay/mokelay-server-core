@@ -1,3 +1,4 @@
+import type { ApprovedFederationProfile, FederationProfileRequest } from './federation/types.js'
 import { type SQL } from 'drizzle-orm'
 import { type H3Event } from 'h3'
 import { z } from 'zod'
@@ -8,6 +9,7 @@ import {
   type TransactionRunner,
 } from './db.js'
 import { mokelayError } from './mokelay-error.js'
+import type { CapabilityPolicy, ExecutionContext, ExecutionLimits, Principal } from './execution-context.js'
 
 const apiJsonUuidPattern = /^[A-Za-z0-9_-]{1,128}$/
 
@@ -31,7 +33,7 @@ export const calculateTemplateSchema = z.object({
   processors: processorsSchema.optional().default([]),
 }).strict()
 
-const conditionTypeSchema = z.enum(['GE', 'GT', 'LE', 'LT', 'NEQ', 'EQ', 'NOTIN', 'IN', 'LIKE'])
+const conditionTypeSchema = z.enum(['GE', 'GT', 'LE', 'LT', 'NEQ', 'EQ', 'NOTIN', 'IN', 'LIKE', 'STARTSWITH', 'CONTAINS', 'ISNULL', 'NOTNULL'])
 const groupTypeSchema = z.enum(['AND', 'OR'])
 
 export type CalculateTemplate = z.infer<typeof calculateTemplateSchema>
@@ -65,6 +67,16 @@ export const conditionSchema: z.ZodType<OrchestrationCondition> = z.lazy(() => z
     optional: z.boolean().optional(),
   }).strict().refine((value) => Object.prototype.hasOwnProperty.call(value, 'fieldValue'), {
     message: 'fieldValue 不能为空。',
+  }).refine(value => value.conditionType !== 'STARTSWITH'
+    || (typeof value.fieldValue === 'string' && value.fieldValue.length > 0)
+    || (value.optional === true && (value.fieldValue == null || value.fieldValue === ''))
+    || calculateTemplateSchema.safeParse(value.fieldValue).success, {
+    message: 'STARTSWITH 条件需要非空字符串、模板或可忽略的空值。',
+  }).refine(value => value.conditionType !== 'CONTAINS'
+    || (typeof value.fieldValue === 'string' && value.fieldValue.length > 0)
+    || (value.optional === true && (value.fieldValue == null || value.fieldValue === ''))
+    || calculateTemplateSchema.safeParse(value.fieldValue).success, {
+    message: 'CONTAINS 条件需要非空字符串、模板或可忽略的空值。',
   }),
   z.object({
     group: z.literal(true),
@@ -95,6 +107,9 @@ export type ExecuteFragmentBlock = Block & {
   inputs: {
     fragmentUuid: string
     params: Record<string, unknown>
+    routing?: { fragmentUuid: string, params: Record<string, unknown> }
+    readScope?: { fragmentUuid: string, params: Record<string, unknown> }
+    writeScope?: { fragmentUuid: string, params: Record<string, unknown> }
   }
   outputs: ['result']
 }
@@ -159,6 +174,9 @@ const executeFragmentBlockSchema: z.ZodType<ExecuteFragmentBlock, z.ZodTypeDef, 
   inputs: z.object({
     fragmentUuid: z.string().regex(apiJsonUuidPattern, 'fragmentUuid 必须是合法的字面量 UUID。'),
     params: z.record(z.unknown()),
+    routing: z.object({ fragmentUuid: z.string().regex(apiJsonUuidPattern), params: z.record(z.unknown()) }).strict().optional(),
+    readScope: z.object({ fragmentUuid: z.string().regex(apiJsonUuidPattern), params: z.record(z.unknown()) }).strict().optional(),
+    writeScope: z.object({ fragmentUuid: z.string().regex(apiJsonUuidPattern), params: z.record(z.unknown()) }).strict().optional(),
   }).strict(),
   outputs: z.tuple([z.literal('result')]),
   nextBlock: nextBlockSchema,
@@ -194,9 +212,13 @@ export const blockSchema: z.ZodType<OrchestrationBlock, z.ZodTypeDef, unknown> =
 ]))
 
 const commonApiJsonShape = {
+  schemaVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+  module: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/).optional(),
   uuid: z.string().min(1, 'API JSON UUID 不能为空。'),
   alias: z.string().optional(),
   blocks: z.array(blockSchema).default([]),
+  inputSchema: z.record(z.unknown()).optional(),
+  resultSchema: z.record(z.unknown()).optional(),
   response: responseConfigSchema.optional(),
   responses: z.record(responseConfigSchema).optional(),
 }
@@ -215,6 +237,8 @@ const fragmentApiJsonSchema = z.object({
   fragment: z.literal(true),
   transaction: z.object({
     datasource: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
+    mode: z.enum(['join', 'savepoint', 'root']).optional(),
+    rls: z.boolean().optional(),
     isolationLevel: z.enum(['read committed', 'repeatable read', 'serializable']).optional(),
     retries: z.number().int().min(0).max(10).optional(),
   }).strict().optional(),
@@ -236,7 +260,20 @@ export type RequestContext = {
 }
 
 type BaseBlockExecutionContext = {
+  traceId?: string
   now: string
+  /** Host-selected non-secret configuration. No implicit access to process.env. */
+  publicConfig?: Readonly<Record<string, unknown>>
+  identity?: Principal
+  subject?: NonNullable<ExecutionContext['databaseScope']>['subject']
+  browser?: ExecutionContext['browser']
+  requestSource?: ExecutionContext['requestSource']
+  service?: ExecutionContext['service']
+  staff?: ExecutionContext['staff']
+  operator?: ExecutionContext['operator']
+  job?: ExecutionContext['job']
+  error?: { code: string, message: string, details?: unknown }
+  iteration?: { item: unknown, index: number }
   blocks: Record<string, {
     inputs: Record<string, unknown>
     outputs: Record<string, unknown>
@@ -310,6 +347,9 @@ export type DatasourceTransactionRunner = <T>(
 export type FragmentInvocation = {
   fragmentUuid: string
   params: Record<string, unknown>
+  routing?: { fragmentUuid: string, params: Record<string, unknown> }
+  readScope?: { fragmentUuid: string, params: Record<string, unknown> }
+  writeScope?: { fragmentUuid: string, params: Record<string, unknown> }
 }
 
 export type FragmentInvoker = (input: FragmentInvocation) => Promise<Record<string, unknown>>
@@ -321,7 +361,19 @@ export type ProcessValue = (
 ) => Promise<unknown>
 
 export type BlockExecutorInput = {
-  event: H3Event
+  event?: H3Event
+  execution?: ExecutionContext
+  moduleErrors?: CapabilityPolicy['errors']
+  /** Host-approved material; never exposed to DSL values or template context. */
+  resolveCredential?: (reference: string, operation: string) => Promise<Uint8Array>
+  resolveFederationProfile?: (profile: FederationProfileRequest) => Promise<ApprovedFederationProfile>
+  resolveDnsTarget?: (reference: string, name: string) => Promise<ApprovedDnsTarget>
+  resolveHttpTarget?: (reference: string) => Promise<ApprovedHttpTarget>
+  resolveObjectReader?: (reference: string, objectKey: string, versionKey?: string) => Promise<ApprovedObjectReader>
+  resolveObjectMetadata?: (reference: string, objectKey: string, versionKey?: string) => Promise<ApprovedObjectMetadata>
+  resolveByteSource?: (reference: string) => Promise<ApprovedByteSource>
+  resolveObjectWriter?: (reference: string, objectKey: string) => Promise<ApprovedObjectWriter>
+  resolveObjectRemover?: (reference: string, objectKey: string, versionKey?: string) => Promise<ApprovedObjectRemover>
   block: Block
   inputs: Record<string, unknown>
   executeSql: SqlExecutor
@@ -335,17 +387,91 @@ export type BlockExecutorInput = {
   invokeFragment: FragmentInvoker
 }
 
+export type ApprovedDnsTarget = Readonly<{
+  servers?: readonly string[]
+  timeoutMs: number
+  maxRecords: number
+  maxResponseBytes: number
+}>
+
+export type ApprovedHttpTarget = Readonly<{
+  url: string
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  headers?: Readonly<Record<string, string>>
+  timeoutMs: number
+  maxResponseBytes: number
+  /** Host-only digest of canonicalJson(body), SHA-256 lowercase hex over UTF-8.
+   * When supplied, missing or changed JSON is rejected before any network I/O. */
+  bodySha256?: string
+  /** Optional host-bound HTTPS transport (e.g. client certificates). Never read from DSL input. */
+  transport?: (url: URL, init: RequestInit) => Promise<Response>
+}>
+
+/** Host closes over provider credentials, bucket and the approved object identity. */
+export type ApprovedObjectReader = Readonly<{
+  timeoutMs: number
+  maxBytes: number
+  read: (signal: AbortSignal) => Promise<{ body: ReadableStream<Uint8Array>; sizeBytes?: number; versionKey?: string | null }>
+}>
+
+/** Sources remain outside JSON values; the host binds each reference to one authorized stream. */
+export type ApprovedByteSource = Readonly<{ maxBytes: number; read: (signal: AbortSignal) => Promise<ReadableStream<Uint8Array>> }>
+/** The host must create an immutable candidate, never overwrite a referenced object. */
+export type ApprovedObjectWriter = Readonly<{
+  timeoutMs: number
+  maxBytes: number
+  write: (body: ReadableStream<Uint8Array>, expected: Readonly<{ sizeBytes: number; sha256: string }>, signal: AbortSignal) => Promise<{ versionKey: string | null; etag: string | null }>
+}>
+
+export type ApprovedObjectMetadata = Readonly<{
+  timeoutMs: number
+  head: (signal: AbortSignal) => Promise<{ sizeBytes: number; versionKey: string | null; etag: string | null; contentType: string | null }>
+}>
+export type ApprovedObjectRemover = Readonly<{
+  timeoutMs: number
+  remove: (signal: AbortSignal) => Promise<void>
+}>
+
 export type BlockExecutor = (input: BlockExecutorInput) => Promise<Record<string, unknown>>
 
 export type BlockDefinition = {
   executor: BlockExecutor
   allowedOutputs: readonly string[]
   requiresDatasource?: boolean
+  effect?: 'pure' | 'read' | 'write' | 'external' | 'http'
+  inputSchema?: z.ZodTypeAny
+  /** Pure cross-field checks; syntactically valid template values may defer to execution. */
+  preflightInputs?: (inputs: Record<string, unknown>) => string | null
+  outputSchema?: z.ZodTypeAny
+  sensitiveInputs?: readonly string[]
+  sensitiveOutputs?: readonly string[]
 }
 
 export type ApiJsonSource = 'system' | 'user'
 
+/** Actual invocation location supplied by the runtime, never by DSL parameters. */
+export type CredentialInvocationSource = Readonly<{ apiUuid: string, blockUuid: string }>
+
 export type OrchestrationHandlerOptions = {
+  resolveDnsTarget?: (reference: string, name: string, module: string, context: ExecutionContext) => Promise<ApprovedDnsTarget>
+  resolveFederationProfile?: (profile: FederationProfileRequest, module: string, context: ExecutionContext) => Promise<ApprovedFederationProfile>
+  resolveHttpTarget?: (reference: string, module: string, context: ExecutionContext) => Promise<ApprovedHttpTarget>
+  resolveObjectReader?: (reference: string, objectKey: string, versionKey: string | undefined, module: string, context: ExecutionContext) => Promise<ApprovedObjectReader>
+  resolveObjectMetadata?: (reference: string, objectKey: string, versionKey: string | undefined, module: string, context: ExecutionContext) => Promise<ApprovedObjectMetadata>
+  resolveByteSource?: (reference: string, module: string, context: ExecutionContext) => Promise<ApprovedByteSource>
+  resolveObjectWriter?: (reference: string, objectKey: string, module: string, context: ExecutionContext) => Promise<ApprovedObjectWriter>
+  resolveObjectRemover?: (reference: string, objectKey: string, versionKey: string | undefined, module: string, context: ExecutionContext) => Promise<ApprovedObjectRemover>
+  resolveCredential?: (reference: string, operation: string, module: string, context: ExecutionContext, source?: CredentialInvocationSource) => Promise<Uint8Array>
+  /** Denied by default. The host must authenticate and authorize the caller. */
+  authorizeDebug?: (event: H3Event) => boolean | Promise<boolean>
+  publicConfig?: Readonly<Record<string, unknown>>
+  context?: ExecutionContext
+  createExecutionContext?: (event: H3Event) => ExecutionContext | Promise<ExecutionContext>
+  resolveCapabilities?: (module: string, context: ExecutionContext) => CapabilityPolicy
+  /** A published Job cannot grant itself cross-tenant execution. Each routing
+   * resolver must also be pinned to a host-approved module and Job kind. */
+  workerTenantPolicies?: Readonly<Record<string, Readonly<{ module: string, kind: string, fragmentUuid: string, commandFragmentUuid: string }>>>
+  limits?: ExecutionLimits
   /** Built-in asset directory; propagated to every Fragment invocation. */
   assetApp?: string
   loadApiJson?: (apiJsonUuid: string) => Promise<unknown>
@@ -389,6 +515,9 @@ export function parseApiJson(apiJsonUuid: string, value: unknown): ApiJson {
   }
 
   assertUniqueDslUuids(parsed.data)
+  if (parsed.data.schemaVersion === 2 && !parsed.data.module) {
+    throw mokelayError('API_JSON_INVALID_SCHEMA', 'DSL v2 必须声明 module。', 400)
+  }
   assertUniqueDeclarations(parsed.data)
   assertApiJsonFlow(parsed.data)
   assertApiJsonResponses(parsed.data)
@@ -602,7 +731,7 @@ function assertFragmentConfiguration(apiJson: ApiJson) {
     'functionName' in block && block.functionName === 'executeFragment'
   ))
 
-  if (executeFragmentBlock) {
+  if (executeFragmentBlock && apiJson.schemaVersion !== 2) {
     throw mokelayError(
       'FRAGMENT_NESTING_FORBIDDEN',
       `Fragment ${apiJson.uuid} 不允许调用 Fragment。`,
@@ -694,6 +823,8 @@ function assertFragmentTemplateScope(apiJson: ApiJson) {
       if (root === 'blocks' || expression === 'now') {
         return
       }
+
+      if (apiJson.schemaVersion === 2 && ['identity', 'subject', 'browser', 'requestSource', 'service', 'staff', 'operator', 'job', 'traceId', 'error', 'iteration'].includes(root ?? '')) return
 
       if (root === 'params') {
         const param = fragmentParamFromExpression(expression)

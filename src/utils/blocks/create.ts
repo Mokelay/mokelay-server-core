@@ -1,5 +1,9 @@
+import { createBatchError } from './create-contract.js'
+import { mysqlColumns, mysqlFields } from './mysql-values.js'
+import { mysqlPhysicalSchema, mysqlRuntimePolicy } from '../mysql-runtime.js'
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
+import { z } from 'zod'
 import { type BlockExecutor, type SqlExecutor } from '../orchestration-schema.js'
 import { mokelayError, type MokelayErrorCode } from '../mokelay-error.js'
 import {
@@ -11,6 +15,17 @@ import {
   isPresentId,
   requireDatabaseType,
 } from './shared.js'
+
+// Keep legacy extension inputs; only the explicit new switch changes SQL semantics.
+const singleCreateInputs = z.object({
+  datasource: z.string().min(1), table: z.string().min(1), fields: z.record(z.unknown()),
+  idField: z.string().min(1), conflictMessage: z.string().optional(),
+  overrideSystemValue: z.boolean().optional(),
+}).passthrough()
+export const createInputs = z.union([singleCreateInputs, z.object({
+  datasource: z.string().min(1), table: z.string().min(1), rows: z.array(z.record(z.unknown())).min(1).max(1000),
+  conflictMessage: z.string().optional(),
+}).passthrough()])
 
 type MysqlColumnMetadata = {
   data_type?: unknown
@@ -48,12 +63,13 @@ function isMysqlUuidDefault(metadata: MysqlColumnMetadata | undefined) {
 
   const dataType = typeof metadata.data_type === 'string' ? metadata.data_type.toLowerCase() : ''
   const defaultValue = typeof metadata.column_default === 'string'
-    ? metadata.column_default.replace(/\s+/g, '').toLowerCase()
+    ? metadata.column_default.replace(/\s+/g, '').toLowerCase().replace(/_utf8mb4/g, '').replace(/\\'/g, "'")
     : ''
   const extra = typeof metadata.extra === 'string' ? metadata.extra.toLowerCase() : ''
 
   return ['char', 'varchar'].includes(dataType)
-    && (defaultValue === 'uuid()' || defaultValue === '(uuid())')
+    && (defaultValue === 'uuid()' || defaultValue === '(uuid())'
+      || defaultValue === "lower(concat(hex(random_bytes(4)),'-',hex(random_bytes(2)),'-4',substr(hex(random_bytes(2)),2),'-',elt((1+(ord(random_bytes(1))&3)),'8','9','a','b'),substr(hex(random_bytes(2)),2),'-',hex(random_bytes(6))))")
     && !extra.includes('auto_increment')
 }
 
@@ -62,6 +78,7 @@ async function mysqlGeneratedIdValue(
   idFieldName: string,
   fields: Record<string, unknown>,
   executeSql: SqlExecutor,
+  datasource: string,
 ) {
   if (fields[idFieldName] !== undefined && fields[idFieldName] !== null && fields[idFieldName] !== '') {
     return undefined
@@ -69,7 +86,7 @@ async function mysqlGeneratedIdValue(
 
   const table = mysqlTableMetadata(tableValue)
   const schemaFilter = table.schemaName
-    ? sql`TABLE_SCHEMA = ${table.schemaName}`
+    ? sql`TABLE_SCHEMA = ${mysqlPhysicalSchema(datasource, table.schemaName)}`
     : sql`TABLE_SCHEMA = DATABASE()`
   const metadata = await executeSql<MysqlColumnMetadata>(
     sql`
@@ -92,16 +109,19 @@ async function mysqlGeneratedIdValue(
  *   "functionName": "create",
  *   "displayName": "创建记录",
  *   "category": "database",
- *   "description": "向 table 插入一条记录，并把物理 idField 映射为标准输出 uuid。",
+ *   "description": "单条 fields 模式返回 uuid；显式 rows 模式原子插入 1–1000 条同列记录，仅返回 affected。",
  *   "inputs": [
  *     { "key": "conflictMessage", "type": "string", "required": false, "description": "唯一键冲突时以 BLOCK_UNIQUE_CONFLICT 返回此消息。" },
  *     { "key": "datasource", "type": "string", "required": true, "description": "数据源名称，对应 ${datasource}_DATABASE_URL。" },
  *     { "key": "table", "type": "string", "required": true, "description": "数据库表名，支持 schema.table。" },
- *     { "key": "fields", "type": "Record<string, unknown>", "required": true, "description": "待插入字段和值。" },
- *     { "key": "idField", "type": "string", "required": true, "description": "插入后返回或读取的唯一 ID 字段。" }
+ *     { "key": "fields", "type": "Record<string, unknown>", "required": false, "description": "待插入字段和值。" },
+ *     { "key": "idField", "type": "string", "required": false, "description": "插入后返回或读取的唯一 ID 字段。" },
+ *     { "key": "rows", "type": "Record<string, unknown>[]", "required": false, "description": "显式批量模式，1–1000 条同列 JSON 记录，最多 64 列、2 MiB；与 fields/idField/overrideSystemValue 互斥。支持整个集合模板。整批一条 SQL，不推断生成 ID。" },
+ *     { "key": "overrideSystemValue", "type": "boolean", "required": false, "description": "默认 false。显式写入预留 identity；fields 必须包含非空 idField。PostgreSQL 使用 OVERRIDING SYSTEM VALUE，MySQL 使用显式 AUTO_INCREMENT 值；均保留数据库约束与可信行隔离。" }
  *   ],
  *   "outputs": [
- *     { "key": "uuid", "type": "string|number", "description": "插入记录的唯一 ID。" }
+ *     { "key": "uuid", "type": "string|number", "description": "单条模式插入记录的唯一 ID。" },
+ *     { "key": "affected", "type": "number", "description": "批量模式实际插入行数。" }
  *   ],
  *   "errors": [
  *     { "code": "BLOCK_UNIQUE_CONFLICT", "description": "设置了 conflictMessage 且插入违反唯一约束。" },
@@ -123,10 +143,39 @@ async function mysqlGeneratedIdValue(
 export const executeCreateBlock: BlockExecutor = async ({ inputs, executeSql, databaseType }) => {
   const actualDatabaseType = requireDatabaseType(databaseType)
   const table = identifierSql(inputs.table, 'table', 'BLOCK_INVALID_TABLE')
-  const fields = { ...getFieldValues(inputs.fields) }
+  if (Object.hasOwn(inputs, 'rows')) {
+    const issue = createBatchError(inputs)
+    if (issue) throw mokelayError('BLOCK_INVALID_FIELDS', issue, 400)
+    const rows = inputs.rows as Record<string, unknown>[]
+    const names = Object.keys(rows[0]!)
+    const columnSql = sql.join(names.map(name => identifierSql(name, 'rows', 'BLOCK_INVALID_FIELDS')), sql`, `)
+    const values = []
+    for (const row of rows) {
+      const fields = actualDatabaseType === 'mysql' ? await mysqlFields(row, inputs, executeSql) : row
+      values.push(sql`(${sql.join(names.map(name => fieldValueSql(fields[name], actualDatabaseType)), sql`, `)})`)
+    }
+    try {
+      const result = await executeSql(sql`INSERT INTO ${table} (${columnSql}) VALUES ${sql.join(values, sql`, `)}${actualDatabaseType === 'postgres' ? sql` RETURNING 1 AS affected_marker` : sql``}`)
+      return { affected: actualDatabaseType === 'postgres' ? result.rows.length : result.affectedRows ?? 0 }
+    } catch (error) {
+      if (isDuplicateRecordError(error) || (error instanceof Error && isDuplicateRecordError(error.cause))) {
+        if (typeof inputs.conflictMessage === 'string' && inputs.conflictMessage.trim()) throw mokelayError('BLOCK_UNIQUE_CONFLICT', inputs.conflictMessage, 409, error)
+        throw mokelayError('BLOCK_DUPLICATE_RECORD', '记录已经存在。', 409, error)
+      }
+      throw error
+    }
+  }
+  const fields = { ...(databaseType === 'mysql' ? await mysqlFields(getFieldValues(inputs.fields), inputs, executeSql) : getFieldValues(inputs.fields)) }
   const idField = getCreateIdField(inputs.idField)
+  if (inputs.overrideSystemValue !== undefined && typeof inputs.overrideSystemValue !== 'boolean') {
+    throw mokelayError('BLOCK_INVALID_FIELDS', 'overrideSystemValue 必须是布尔值。', 400)
+  }
+  if (inputs.overrideSystemValue && !isPresentId(fields[idField.fieldName])) {
+    throw mokelayError('BLOCK_INVALID_FIELDS', 'overrideSystemValue 需要 fields 显式包含非空 idField。', 400)
+  }
+  const override = inputs.overrideSystemValue ? sql`OVERRIDING SYSTEM VALUE ` : sql``
   const generatedMysqlId = actualDatabaseType === 'mysql'
-    ? await mysqlGeneratedIdValue(inputs.table, idField.fieldName, fields, executeSql)
+    ? await mysqlGeneratedIdValue(inputs.table, idField.fieldName, fields, executeSql, String(inputs.datasource))
     : undefined
 
   if (generatedMysqlId) {
@@ -139,9 +188,9 @@ export const executeCreateBlock: BlockExecutor = async ({ inputs, executeSql, da
 
   try {
     const result = actualDatabaseType === 'postgres'
-      ? await executeSql(sql`INSERT INTO ${table} (${columnSql}) VALUES (${valueSql}) RETURNING ${idField.fieldSql}`)
+      ? await executeSql(sql`INSERT INTO ${table} (${columnSql}) ${override}VALUES (${valueSql}) RETURNING ${idField.fieldSql}`)
       : await executeSql(sql`INSERT INTO ${table} (${columnSql}) VALUES (${valueSql})`)
-    const uuid = actualDatabaseType === 'postgres'
+    let uuid = actualDatabaseType === 'postgres'
       ? result.rows[0]?.[idField.fieldName]
       : isPresentId(fields[idField.fieldName])
         ? fields[idField.fieldName]
@@ -151,6 +200,14 @@ export const executeCreateBlock: BlockExecutor = async ({ inputs, executeSql, da
 
     if (uuid === undefined || uuid === null || uuid === '') {
       throw mokelayError('BLOCK_CREATE_MISSING_ID', 'create Block 未返回插入记录的唯一 ID。', 500)
+    }
+
+    if (actualDatabaseType === 'mysql' && mysqlRuntimePolicy(String(inputs.datasource))) {
+      const metadata = (await mysqlColumns(String(inputs.datasource), String(inputs.table), executeSql)).find(column => column.name === idField.fieldName)
+      if (metadata?.type === 'bigint') {
+        if (typeof uuid === 'number' && !Number.isSafeInteger(uuid)) throw mokelayError('BLOCK_CREATE_MISSING_ID', '数据库返回了不精确的 BIGINT 标识。', 500)
+        uuid = String(uuid)
+      }
     }
 
     return { uuid }

@@ -7,7 +7,7 @@ import { getSingleParam, processorConfigError, type ProcessorExecutor } from './
  *   "functionName": "env_value",
  *   "displayName": "环境变量值",
  *   "category": "runtime",
- *   "description": "读取指定环境变量，常用于把发布目录、开关等运行时配置注入模板。",
+ *   "description": "读取宿主 publicConfig 白名单中的非敏感配置；不再直接读取环境变量。",
  *   "inputs": [
  *     {
  *       "key": "value",
@@ -21,14 +21,14 @@ import { getSingleParam, processorConfigError, type ProcessorExecutor } from './
  *       "key": "envKey",
  *       "type": "string",
  *       "required": true,
- *       "description": "唯一参数，非空环境变量 key；执行时会 trim 后读取 process.env。"
+ *       "description": "唯一参数，宿主 publicConfig 中公开的 key。"
  *     }
  *   ],
  *   "outputs": [
  *     {
  *       "key": "value",
  *       "type": "string|undefined",
- *       "description": "返回 process.env[envKey.trim()]。"
+ *       "description": "返回 publicConfig[envKey.trim()]；未公开的 key 抛错。"
  *     }
  *   ],
  *   "errors": [
@@ -66,16 +66,16 @@ import { getSingleParam, processorConfigError, type ProcessorExecutor } from './
  *       "description": "不需要数据库连接。"
  *     },
  *     {
- *       "key": "usesEnvironment",
+ *       "key": "usesPublicConfig",
  *       "type": "boolean",
  *       "value": true,
- *       "description": "读取 process.env。"
+ *       "description": "仅访问宿主传入的白名单。"
  *     },
  *     {
  *       "key": "sideEffect",
  *       "type": "string",
- *       "value": "read-env",
- *       "description": "只读取环境变量，不写入外部系统。"
+ *       "value": "read-public-config",
+ *       "description": "只读取宿主配置，不写入外部系统。"
  *     }
  *   ],
  *   "examples": [
@@ -91,12 +91,16 @@ import { getSingleParam, processorConfigError, type ProcessorExecutor } from './
  *   ]
  * }
  */
-export const envValueProcessor: ProcessorExecutor = ({ params }) => {
+export const envValueProcessor: ProcessorExecutor = ({ params, context }) => {
   const envKey = getSingleParam('env_value', params)
 
   if (typeof envKey !== 'string' || !envKey.trim()) {
     processorConfigError('env_value', 'param 必须是非空环境变量 key。')
   }
 
-  return process.env[envKey.trim()]
+  const config = context?.publicConfig
+  if (!config || !Object.prototype.hasOwnProperty.call(config, envKey.trim())) {
+    processorConfigError('env_value', '配置项未被宿主公开。')
+  }
+  return config[envKey.trim()]
 }

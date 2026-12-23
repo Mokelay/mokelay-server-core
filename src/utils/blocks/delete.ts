@@ -1,7 +1,8 @@
+import { mysqlConditions } from './mysql-values.js'
 import { sql } from 'drizzle-orm'
 import { type BlockExecutor } from '../orchestration-schema.js'
 import {
-  buildWhereSql,
+  requireWriteWhere,
   getConditions,
   identifierSql,
   requireDatabaseType,
@@ -18,7 +19,7 @@ import {
  *   "inputs": [
  *     { "key": "datasource", "type": "string", "required": true, "description": "数据源名称，对应 ${datasource}_DATABASE_URL。" },
  *     { "key": "table", "type": "string", "required": true, "description": "数据库表名，支持 schema.table。" },
- *     { "key": "conditions", "type": "OrchestrationCondition[]", "required": false, "description": "可选过滤条件；省略时会删除整表记录。" }
+ *     { "key": "conditions", "type": "OrchestrationCondition[]", "required": true, "description": "必须保留至少一个有效过滤条件；空条件或所有可选条件被忽略时拒绝执行。" }
  *   ],
  *   "outputs": [
  *     { "key": "affected", "type": "number", "description": "删除影响行数。" }
@@ -39,15 +40,11 @@ import {
 export const executeDeleteBlock: BlockExecutor = async ({ inputs, executeSql, databaseType }) => {
   const actualDatabaseType = requireDatabaseType(databaseType)
   const table = identifierSql(inputs.table, 'table', 'BLOCK_INVALID_TABLE')
-  const conditions = getConditions(inputs.conditions)
-  const where = buildWhereSql(conditions)
+  const conditions = databaseType === 'mysql' ? await mysqlConditions(getConditions(inputs.conditions), inputs, executeSql) : getConditions(inputs.conditions)
+  const where = requireWriteWhere(conditions)
   const result = actualDatabaseType === 'postgres'
-    ? await executeSql(where
-      ? sql`DELETE FROM ${table} WHERE ${where} RETURNING 1 AS affected_marker`
-      : sql`DELETE FROM ${table} RETURNING 1 AS affected_marker`)
-    : await executeSql(where
-      ? sql`DELETE FROM ${table} WHERE ${where}`
-      : sql`DELETE FROM ${table}`)
+    ? await executeSql(sql`DELETE FROM ${table} WHERE ${where} RETURNING 1 AS affected_marker`)
+    : await executeSql(sql`DELETE FROM ${table} WHERE ${where}`)
 
   return { affected: actualDatabaseType === 'postgres' ? result.rows.length : result.affectedRows ?? 0 }
 }

@@ -1,3 +1,4 @@
+import { requireHttpEvent } from '../execution-context.js'
 import { type BlockExecutor } from '../orchestration-schema.js'
 import {
   defaultOAuthScopes,
@@ -60,6 +61,7 @@ function normalizeScopes(value: unknown, provider: ReturnType<typeof normalizeOA
  * }
  */
 export const executeOAuthAuthorizeUrlBlock: BlockExecutor = async ({ event, inputs }) => {
+  event = requireHttpEvent(event)
   const provider = normalizeOAuthProvider(inputs.provider)
   const redirect = normalizeRelativeRedirect(inputs.redirect)
   const redirectOrigin = normalizeOAuthRedirectOrigin(event, inputs.redirectOrigin)

@@ -6,6 +6,23 @@ import type { SqlExecutionResult } from '../src/utils/db.js'
 
 const pgDialect = new PgDialect()
 
+it('preserves null predicates inside relation OR groups in both rows and count queries', async () => {
+  const { queries } = await runPageBlock({ ...employeePageInputs, conditions: [
+    { group: true, groupType: 'OR', groups: [
+      { group: false, fieldName: 'enterprise.expires_at', conditionType: 'ISNULL', fieldValue: null },
+      { group: false, fieldName: 'enterprise.expires_at', conditionType: 'GT', fieldValue: '2026-12-03T00:00:00Z' },
+    ] },
+    { group: false, fieldName: 'enterprise.deleted_at', conditionType: 'ISNULL', fieldValue: null, optional: true },
+    { group: false, fieldName: 'enterprise.verified_at', conditionType: 'NOTNULL', fieldValue: null, optional: true },
+  ] }, [[], [{ total: 0 }]])
+  expect(queries).toHaveLength(2)
+  for (const query of queries) {
+    expect(query.sql).toContain('("enterprise"."expires_at" IS NULL) OR ("enterprise"."expires_at" >')
+    expect(query.sql).toContain('"enterprise"."deleted_at" IS NULL')
+    expect(query.sql).toContain('"enterprise"."verified_at" IS NOT NULL')
+  }
+})
+
 type RecordedQuery = {
   sql: string
   params: unknown[]

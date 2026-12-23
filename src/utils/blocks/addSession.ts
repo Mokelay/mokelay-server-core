@@ -1,3 +1,4 @@
+import { requireHttpEvent } from '../execution-context.js'
 import { type BlockExecutor } from '../orchestration-schema.js'
 import { mokelayError } from '../mokelay-error.js'
 import { setSessionValue } from '../session.js'
@@ -33,6 +34,7 @@ import { getSessionKey } from './shared.js'
  * }
  */
 export const executeAddSessionBlock: BlockExecutor = async ({ event, inputs }) => {
+  event = requireHttpEvent(event)
   const key = getSessionKey(inputs.key)
 
   if (!Object.prototype.hasOwnProperty.call(inputs, 'value')) {

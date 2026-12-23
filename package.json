@@ -54,22 +54,32 @@
   "dependencies": {
     "@adonisjs/hash": "^9.1.1",
     "@aws-sdk/client-s3": "^3.1053.0",
+    "@js-temporal/polyfill": "0.5.1",
+    "@node-saml/node-saml": "5.2.0",
     "@vue-flow/core": "1.48.2",
     "@vue/server-renderer": "3.5.22",
+    "@xmldom/xmldom": "0.8.15",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
     "axios": "1.8.1",
     "drizzle-orm": "^0.44.5",
     "echarts": "6.0.0",
     "element-ui": "npm:element-plus@2.14.0",
     "h3": "^1.15.4",
+    "hash-wasm": "4.12.0",
     "json-editor-vue": "0.18.1",
+    "lib0": "0.2.121",
     "mokelay-components": "0.2.13",
     "mysql2": "^3.22.3",
     "nodemailer": "9.0.3",
     "openai": "^6.36.0",
+    "openid-client": "6.9.1",
+    "pinyin-pro": "3.29.5",
     "postgres": "^3.4.7",
     "qrcode": "1.5.4",
     "vanilla-jsoneditor": "3.6.1",
     "vue": "3.5.22",
+    "yjs": "13.6.33",
     "zod": "^3.25.76"
   },
   "peerDependencies": {
@@ -83,9 +93,11 @@
   "devDependencies": {
     "@types/node": "^25.6.0",
     "@types/nodemailer": "8.0.1",
+    "jose": "6.2.19",
     "nitropack": "^2.12.9",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.4"
+    "vitest": "^3.2.4",
+    "xml-crypto": "6.4.0"
   },
   "engines": {
     "node": ">=20"

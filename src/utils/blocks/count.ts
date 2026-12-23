@@ -1,3 +1,4 @@
+import { mysqlConditions } from './mysql-values.js'
 import { sql } from 'drizzle-orm'
 import { type BlockExecutor } from '../orchestration-schema.js'
 import {
@@ -41,7 +42,7 @@ import {
 export const executeCountBlock: BlockExecutor = async ({ inputs, executeSql, databaseType }) => {
   const actualDatabaseType = requireDatabaseType(databaseType)
   const table = identifierSql(inputs.table, 'table', 'BLOCK_INVALID_TABLE')
-  const conditions = getConditions(inputs.conditions)
+  const conditions = databaseType === 'mysql' ? await mysqlConditions(getConditions(inputs.conditions), inputs, executeSql) : getConditions(inputs.conditions)
   const where = buildWhereSql(conditions)
   const result = await executeSql<{ total: number | string | bigint }>(where
     ? sql`SELECT ${countExpressionSql(actualDatabaseType)} AS total FROM ${table} WHERE ${where}`

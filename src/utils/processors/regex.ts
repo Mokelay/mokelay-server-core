@@ -1,6 +1,6 @@
 import {
   compileRegex,
-  getSingleParam,
+  processorConfigError,
   processorValidationError,
   type ProcessorExecutor,
 } from './shared.js'
@@ -12,7 +12,7 @@ import {
  *   "functionName": "regex",
  *   "displayName": "正则校验",
  *   "category": "validation",
- *   "description": "校验字符串必须匹配指定正则。",
+ *   "description": "默认校验字符串必须匹配正则；param 第二项 test 返回布尔匹配结果。",
  *   "inputs": [
  *     {
  *       "key": "value",
@@ -32,14 +32,15 @@ import {
  *       "key": "pattern",
  *       "type": "string",
  *       "required": true,
- *       "description": "唯一参数，非空正则字符串，可写为 \"^[a-z]+$\" 或 \"/^[a-z]+$/i\"。"
+ *       "description": "首个参数，非空正则字符串，可写为 \"^[a-z]+$\" 或 \"/^[a-z]+$/i\"。"
  *     }
+ *     , { "key": "mode", "type": "string", "required": false, "description": "可选 test；返回布尔匹配结果。" }
  *   ],
  *   "outputs": [
  *     {
  *       "key": "value",
- *       "type": "string",
- *       "description": "校验通过时返回原值。"
+ *       "type": "string | boolean",
+ *       "description": "默认返回原值；test 模式返回 boolean。"
  *     }
  *   ],
  *   "errors": [
@@ -101,7 +102,9 @@ import {
  * }
  */
 export const regexProcessor: ProcessorExecutor = ({ value, params, label }) => {
-  const regex = compileRegex('regex', getSingleParam('regex', params))
+  if (params.length < 1 || params.length > 2 || (params.length === 2 && params[1] !== 'test')) processorConfigError('regex', '第二个参数仅支持 test。')
+  const regex = compileRegex('regex', params[0])
+  if (params[1] === 'test') return typeof value === 'string' && regex.test(value)
 
   if (typeof value !== 'string' || !regex.test(value)) {
     processorValidationError('regex', label, `不符合正则 ${regex.toString()}。`)

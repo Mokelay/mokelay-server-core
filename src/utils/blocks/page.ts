@@ -1,3 +1,4 @@
+import { mysqlConditions } from './mysql-values.js'
 import { sql, type SQL } from 'drizzle-orm'
 import { mokelayError, type MokelayErrorCode } from '../mokelay-error.js'
 import { type BlockExecutor, type OrchestrationCondition } from '../orchestration-schema.js'
@@ -11,7 +12,10 @@ import {
   isRecord,
   normalizeCountTotal,
   orderBySql,
+  nullOrderedFieldSql,
   requireDatabaseType,
+  startsWithSql,
+  containsSql,
 } from './shared.js'
 
 type PageRelationType = 'left' | 'inner'
@@ -178,13 +182,17 @@ function relationConditionSql(condition: OrchestrationCondition, context: Relati
     return sql.join(parts, condition.groupType === 'AND' ? sql` AND ` : sql` OR `)
   }
 
-  if (condition.optional === true && isEmptyOptionalConditionValue(condition.fieldValue)) {
+  if (condition.optional === true && !['ISNULL', 'NOTNULL'].includes(condition.conditionType) && isEmptyOptionalConditionValue(condition.fieldValue)) {
     return undefined
   }
 
   const column = qualifiedFieldSql(condition.fieldName, context.baseAlias, context, 'BLOCK_INVALID_CONDITIONS')
 
   switch (condition.conditionType) {
+    case 'ISNULL':
+      return sql`${column} IS NULL`
+    case 'NOTNULL':
+      return sql`${column} IS NOT NULL`
     case 'EQ':
       return sql`${column} = ${condition.fieldValue}`
     case 'NEQ':
@@ -197,6 +205,10 @@ function relationConditionSql(condition: OrchestrationCondition, context: Relati
       return sql`${column} < ${condition.fieldValue}`
     case 'LE':
       return sql`${column} <= ${condition.fieldValue}`
+    case 'STARTSWITH':
+      return startsWithSql(column, condition.fieldValue)
+    case 'CONTAINS':
+      return containsSql(column, condition.fieldValue)
     case 'LIKE':
       return sql`LOWER(${column}) LIKE LOWER(${`%${String(condition.fieldValue)}%`})`
     case 'IN':
@@ -230,7 +242,7 @@ function relationWhereSql(conditions: OrchestrationCondition[], context: Relatio
   return sql.join(parts, sql` AND `)
 }
 
-function relationOrderBySql(value: unknown, context: RelationSqlContext) {
+function relationOrderBySql(value: unknown, context: RelationSqlContext, databaseType: ReturnType<typeof requireDatabaseType>) {
   if (value === undefined) {
     return undefined
   }
@@ -250,7 +262,7 @@ function relationOrderBySql(value: unknown, context: RelationSqlContext) {
       throw mokelayError('BLOCK_INVALID_ORDER_BY_DIRECTION', 'orderBy.direction 只能是 ASC 或 DESC。', 400)
     }
 
-    return sql`${qualifiedFieldSql(item.fieldName, context.baseAlias, context, 'BLOCK_INVALID_ORDER_BY_FIELD')} ${sql.raw(direction)}`
+    return nullOrderedFieldSql(qualifiedFieldSql(item.fieldName, context.baseAlias, context, 'BLOCK_INVALID_ORDER_BY_FIELD'), direction, item.nulls, databaseType)
   })
 
   return orders.length > 0 ? sql.join(orders, sql`, `) : undefined
@@ -293,7 +305,7 @@ function relationJoinSql(relations: PageRelation[], context: RelationSqlContext)
  *     { "key": "fields", "type": "string[]", "required": true, "description": "需要返回的字段列表。" },
  *     { "key": "relations", "type": "PageRelation[]", "required": false, "description": "可选一跳关联读取配置。配置后基表会使用内部 alias；未限定的 fields、conditions、orderBy 默认指向基表，alias.fieldName 可指向关联表。relation.fields 的 as 必填，用于避免返回字段冲突。" },
  *     { "key": "conditions", "type": "OrchestrationCondition[]", "required": false, "description": "可选过滤条件。" },
- *     { "key": "orderBy", "type": "OrderBy[]", "required": false, "description": "可选排序配置。" },
+ *     { "key": "orderBy", "type": "OrderBy[]", "required": false, "description": "每项可显式配置 nulls:first|last；省略保留数据库默认。可选排序配置。" },
  *     { "key": "page", "type": "number|string", "required": false, "defaultValue": 1, "description": "页码，必须为正整数。" },
  *     { "key": "pageSize", "type": "number|string", "required": false, "defaultValue": 20, "description": "每页数量，必须为正整数。" }
  *   ],
@@ -328,13 +340,13 @@ export const executePageBlock: BlockExecutor = async ({ inputs, executeSql, data
   const table = identifierSql(inputs.table, 'table', 'BLOCK_INVALID_TABLE')
   const fields = getFields(inputs.fields)
   const relations = getPageRelations(inputs.relations)
-  const conditions = getConditions(inputs.conditions)
+  const conditions = databaseType === 'mysql' ? await mysqlConditions(getConditions(inputs.conditions), inputs, executeSql) : getConditions(inputs.conditions)
   const page = getPositiveInteger(inputs.page, 'page', 1, 'BLOCK_INVALID_PAGE')
   const pageSize = getPositiveInteger(inputs.pageSize, 'pageSize', 20, 'BLOCK_INVALID_PAGE_SIZE')
 
   if (relations.length === 0) {
     const where = buildWhereSql(conditions)
-    const orderBy = orderBySql(inputs.orderBy)
+    const orderBy = orderBySql(inputs.orderBy, databaseType)
     const selectedFields = sql.join(fields.map((field) => identifierSql(field, 'fields', 'BLOCK_INVALID_FIELDS')), sql`, `)
     const baseQuery = sql`FROM ${table}`
     const dataQuery = where
@@ -370,7 +382,7 @@ export const executePageBlock: BlockExecutor = async ({ inputs, executeSql, data
     relationAliases: new Set(relations.map((relation) => relation.alias)),
   }
   const where = relationWhereSql(conditions, context)
-  const orderBy = relationOrderBySql(inputs.orderBy, context)
+  const orderBy = relationOrderBySql(inputs.orderBy, context, actualDatabaseType)
   const selectedFields = relationSelectFieldsSql(fields, relations, context)
   const joins = relationJoinSql(relations, context)
   const baseQuery = sql`FROM ${table} AS ${sql.identifier(context.baseAlias)} ${joins}`

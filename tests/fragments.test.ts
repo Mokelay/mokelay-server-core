@@ -93,6 +93,7 @@ async function requestApis(
   query = '',
 ) {
   const handler = createMokelayOrchestrationHandler({
+    authorizeDebug: () => true,
     loadApiJson: async (uuid) => apis[uuid],
     blockDefinitions: definitions,
   })

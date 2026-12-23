@@ -1,4 +1,4 @@
-import { getSingleParam, isNullishProcessorValue, type ProcessorExecutor } from './shared.js'
+import { isNullishProcessorValue, processorConfigError, type ProcessorExecutor } from './shared.js'
 
 /**
  * @serverProcessorDoc
@@ -7,7 +7,7 @@ import { getSingleParam, isNullishProcessorValue, type ProcessorExecutor } from 
  *   "functionName": "default_value",
  *   "displayName": "默认值",
  *   "category": "transform",
- *   "description": "当当前值为空时返回配置的默认值，适合兼容新增的可选请求字段。",
+ *   "description": "缺省保留旧空值行为；param 的第二项为 missing 时只填充 undefined，保留显式 null、空串、false 和 0。",
  *   "inputs": [
  *     {
  *       "key": "value",
@@ -27,7 +27,7 @@ import { getSingleParam, isNullishProcessorValue, type ProcessorExecutor } from 
  *       "key": "fallback",
  *       "type": "unknown",
  *       "required": true,
- *       "description": "唯一参数，当前值为空时返回的默认值。"
+ *       "description": "默认值；可选第二项 missing 表示仅缺失时填充。"
  *     }
  *   ],
  *   "outputs": [
@@ -92,5 +92,6 @@ import { getSingleParam, isNullishProcessorValue, type ProcessorExecutor } from 
  * }
  */
 export const defaultValueProcessor: ProcessorExecutor = ({ value, params }) => {
-  return isNullishProcessorValue(value) ? getSingleParam('default_value', params) : value
+  if (params.length < 1 || params.length > 2 || (params.length === 2 && params[1] !== 'missing')) processorConfigError('default_value', '参数为 fallback，可选第二项 missing 表示仅缺失时填充。')
+  return (params[1] === 'missing' ? value === undefined : isNullishProcessorValue(value)) ? params[0] : value
 }

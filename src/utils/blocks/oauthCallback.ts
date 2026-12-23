@@ -1,3 +1,4 @@
+import { requireHttpEvent } from '../execution-context.js'
 import { type BlockExecutor } from '../orchestration-schema.js'
 import { mokelayError } from '../mokelay-error.js'
 import { setSessionValue } from '../session.js'
@@ -75,6 +76,7 @@ const noRegistration = {
  * }
  */
 export const executeOAuthCallbackBlock: BlockExecutor = async ({ event, inputs, executeSql, databaseType }) => {
+  event = requireHttpEvent(event)
   const provider = normalizeOAuthProvider(inputs.provider)
   const providerError = stringInput(inputs.error)
 

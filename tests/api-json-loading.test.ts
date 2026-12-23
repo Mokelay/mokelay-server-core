@@ -35,6 +35,14 @@ afterEach(() => {
 })
 
 describe('HTTP API JSON loading', () => {
+  it('refuses stale R2 after a published endpoint is returned to draft', async () => {
+    const uuid = 'unpublished_endpoint'
+    loadApiJsonFromR2Mock.mockResolvedValue(JSON.stringify(endpointApi(uuid)))
+    const executeSql = vi.fn(async () => ({ databaseType: 'postgres', rows: [
+      { api_json: endpointApi(uuid), fragment: false, status: 'draft' },
+    ] })) as unknown as DatasourceSqlExecutor
+    await expect(loadApiJson(uuid, executeSql)).rejects.toMatchObject({ data: { code: 'API_JSON_NOT_FOUND' } })
+  })
   it.each(['draft', 'published'])('does not let stale R2 endpoint JSON shadow a %s Fragment record', async (status) => {
     const uuid = `stale_r2_${status}_fragment`
     loadApiJsonFromR2Mock.mockResolvedValue(JSON.stringify(endpointApi(uuid)))
@@ -60,7 +68,7 @@ describe('HTTP API JSON loading', () => {
     expect(executeSql).toHaveBeenCalledOnce()
   })
 
-  it('preserves R2 priority for a non-Fragment database record', async () => {
+  it('uses the authoritative published revision instead of a stale R2 object', async () => {
     const uuid = 'r2_endpoint_priority'
     const r2Api = endpointApi(uuid)
     loadApiJsonFromR2Mock.mockResolvedValue(JSON.stringify(r2Api))
@@ -69,7 +77,7 @@ describe('HTTP API JSON loading', () => {
       rows: [{ api_json: { ...r2Api, response: { source: 'database' } }, fragment: false, status: 'published' }],
     })) as unknown as DatasourceSqlExecutor
 
-    await expect(loadApiJson(uuid, executeSql)).resolves.toEqual(r2Api)
+    await expect(loadApiJson(uuid, executeSql)).resolves.toEqual({ ...r2Api, response: { source: 'database' } })
   })
 
   it('does not resurrect a deleted database API from a stale R2 object', async () => {

@@ -1,4 +1,4 @@
-import { hashPassword } from '../password.js'
+import { hashPassword, passwordHashOptions } from '../password.js'
 import { processorValidationError, type ProcessorExecutor } from './shared.js'
 
 /**
@@ -8,7 +8,7 @@ import { processorValidationError, type ProcessorExecutor } from './shared.js'
  *   "functionName": "hash_make",
  *   "displayName": "生成密码 Hash",
  *   "category": "security",
- *   "description": "把明文密码字符串转换为服务端密码 hash。",
+ *   "description": "生成随机盐 PHC 密码哈希；无参数保持 scrypt 兼容。显式 profile 支持 Argon2id（默认 64MiB、3 次、1 lane）及受限 scrypt 成本。进程串行计算，排队最多64项。",
  *   "inputs": [
  *     {
  *       "key": "value",
@@ -25,11 +25,10 @@ import { processorValidationError, type ProcessorExecutor } from './shared.js'
  *   ],
  *   "params": [
  *     {
- *       "key": "param",
- *       "type": "never",
+ *       "key": "profile",
+ *       "type": "object",
  *       "required": false,
- *       "defaultValue": [],
- *       "description": "不读取 param；应省略 param，或配置后也不会被执行器使用。"
+ *       "description": "algorithm:argon2id 可配 memoryKiB 19456–65536、iterations 2–6、parallelism 1–4；algorithm:scrypt 可配 cost 16384–131072（二次幂）、blockSize 8、parallelism 1–4。"
  *     }
  *   ],
  *   "outputs": [
@@ -52,6 +51,12 @@ import { processorValidationError, type ProcessorExecutor } from './shared.js'
  *       "required": true,
  *       "value": "hash_make",
  *       "description": "Processor 名称；可使用字符串简写或对象配置。"
+ *     },
+ *     {
+ *       "key": "param",
+ *       "type": "object",
+ *       "required": false,
+ *       "description": "算法和有界成本 profile；旧配置省略参数时保持 scrypt。"
  *     }
  *   ],
  *   "runtime": [
@@ -86,10 +91,14 @@ import { processorValidationError, type ProcessorExecutor } from './shared.js'
  *   ]
  * }
  */
-export const hashMakeProcessor: ProcessorExecutor = async ({ value, label }) => {
-  if (typeof value !== 'string') {
-    processorValidationError('hash_make', label, '必须是字符串。')
-  }
-
-  return await hashPassword(value)
+export const hashMakeProcessor: ProcessorExecutor = async ({ value, params, label, execution, schemaVersion }) => {
+  if (typeof value !== 'string') processorValidationError('hash_make', label, '必须是字符串。')
+  let options
+  try {
+    if(params.length===0)options=passwordHashOptions()
+    else if(params.length===1 && params[0] && typeof params[0]==='object' && !Array.isArray(params[0]))options=passwordHashOptions(params[0])
+    else if(schemaVersion!==2)options=passwordHashOptions() // historical unused params
+    else throw new Error()
+  } catch { return processorValidationError('hash_make',label,'密码算法或成本配置无效。') }
+  return await hashPassword(value, options, execution)
 }

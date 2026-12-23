@@ -752,12 +752,14 @@ export const executeCascadeDeleteBlock: BlockExecutor = async ({
   inputs,
   databaseType,
   withTransaction,
+  executeSql: currentExecuteSql,
+  inTransaction,
   processValue,
 }) => {
   const configuration = normalizeConfiguration(inputs)
   const actualDatabaseType = requireDatabaseType(databaseType)
 
-  if (!withTransaction) {
+  if (!withTransaction && !inTransaction) {
     throw mokelayError(
       'BLOCK_SQL_UNSUPPORTED',
       'cascadeDelete Block 必须在 datasource transaction runner 中执行。',
@@ -765,7 +767,10 @@ export const executeCascadeDeleteBlock: BlockExecutor = async ({
     )
   }
 
-  return await withTransaction(async (executeSql) => {
+  const run: import('../db.js').TransactionRunner = inTransaction
+    ? async callback => callback(currentExecuteSql)
+    : withTransaction!
+  return await run(async (executeSql) => {
     const selections = new Map<string, NodeSelection>()
     let selectedCount = 0
 

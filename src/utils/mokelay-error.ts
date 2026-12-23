@@ -1,7 +1,22 @@
 import { createError, isError } from 'h3'
+import type { ModuleErrorDefinition } from './execution-context.js'
+import { checkJsonContract } from './json-contract.js'
 import type { MokelayDebugResponse } from './orchestration-schema.js'
 
 export const mokelayErrorCodes = [
+  'APPLICATION_RELEASE_INVALID',
+  'RUNTIME_CONTEXT_INVALID',
+  'RUNTIME_CANCELLED',
+  'RUNTIME_DEADLINE_EXCEEDED',
+  'RUNTIME_LIMIT_EXCEEDED',
+  'CSV_ROW_LIMIT_EXCEEDED',
+  'RUNTIME_CAPABILITY_DENIED',
+  'RUNTIME_TRANSPORT_REQUIRED',
+  'TRANSACTION_SIDE_EFFECT_FORBIDDEN',
+  'TRANSACTION_REQUIRED',
+  'TRANSACTION_PARENT_FORBIDDEN',
+  'FRAGMENT_CYCLE',
+  'BLOCK_WRITE_UNSCOPED',
   'ASSET_APP_INVALID',
   'PAGE_ASSET_UUID_DUPLICATE',
   'API_JSON_UUID_INVALID',
@@ -105,11 +120,28 @@ export type MokelayErrorCode = typeof mokelayErrorCodes[number]
 export type MokelayErrorResponse = {
   ok: false
   error: {
-    code: MokelayErrorCode
+    code: string
     message: string
     details?: unknown
   }
   debug?: MokelayDebugResponse
+}
+
+const registeredErrors = new WeakSet<object>()
+
+/** Only errors constructed with a host-approved definition retain a module code. */
+export function moduleError(code: string, definition: ModuleErrorDefinition, details?: unknown) {
+  if (!/^[A-Z][A-Z0-9_]{1,99}$/.test(code) || !definition.message || definition.message.length > 500
+    || !Number.isInteger(definition.statusCode) || definition.statusCode < 400 || definition.statusCode > 599) {
+    throw mokelayError('API_JSON_INVALID_SCHEMA', '模块错误契约无效。', 500)
+  }
+  if (details !== undefined) {
+    if (!definition.detailsSchema) throw mokelayError('API_JSON_INVALID_SCHEMA', '模块错误未声明详情契约。', 500)
+    checkJsonContract(details, definition.detailsSchema, 'error.details')
+  }
+  const error = createError({ statusCode: definition.statusCode, message: definition.message, data: { code, ...(details === undefined ? {} : { details }) } })
+  registeredErrors.add(error)
+  return error
 }
 
 const mokelayErrorCodeSet = new Set<string>(mokelayErrorCodes)
@@ -126,8 +158,8 @@ function getMokelayErrorCode(error: unknown) {
 
   const code = error.data.code
 
-  return typeof code === 'string' && mokelayErrorCodeSet.has(code)
-    ? code as MokelayErrorCode
+  return typeof code === 'string' && (mokelayErrorCodeSet.has(code) || registeredErrors.has(error))
+    ? code
     : undefined
 }
 

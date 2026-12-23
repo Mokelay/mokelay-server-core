@@ -1,3 +1,4 @@
+import { requireHttpEvent } from '../execution-context.js'
 import { type BlockExecutor } from '../orchestration-schema.js'
 import { readSessionValue } from '../session.js'
 import { getSessionKey, isRecord } from './shared.js'
@@ -30,6 +31,7 @@ import { getSessionKey, isRecord } from './shared.js'
  * }
  */
 export const executeReadSessionBlock: BlockExecutor = async ({ event, inputs }) => {
+  event = requireHttpEvent(event)
   const key = getSessionKey(inputs.key)
 
   try {

@@ -1,4 +1,5 @@
-import { processorValidationError, type ProcessorExecutor } from './shared.js'
+import { checkFiniteNumber, checkJsonNumber, numberCheckMode } from './json-number.js'
+import { processorConfigError, processorValidationError, type ProcessorExecutor } from './shared.js'
 
 /**
  * @serverProcessorDoc
@@ -7,7 +8,7 @@ import { processorValidationError, type ProcessorExecutor } from './shared.js'
  *   "functionName": "number_check",
  *   "displayName": "数字校验",
  *   "category": "validation",
- *   "description": "校验值是有限数字，或可以转换成有限数字的非空字符串。",
+ *   "description": "默认保留有限数字校验；显式 json-safe 模式限制 JSON 十进制格式、2000 字符及安全数值范围，拒绝转换后十进制值改变。返回原值，不执行转换。",
  *   "inputs": [
  *     {
  *       "key": "value",
@@ -25,10 +26,10 @@ import { processorValidationError, type ProcessorExecutor } from './shared.js'
  *   "params": [
  *     {
  *       "key": "param",
- *       "type": "never",
+ *       "type": "object",
  *       "required": false,
  *       "defaultValue": [],
- *       "description": "不读取 param；应省略 param，或配置后也不会被执行器使用。"
+ *       "description": "可选 {mode: 'json-safe' | 'legacy'}。未声明 mode 保持旧配置行为；json-safe 要求十进制文本与 Number 的最短十进制输出等值，绝对值不超过 MAX_SAFE_INTEGER。"
  *     }
  *   ],
  *   "outputs": [
@@ -41,7 +42,7 @@ import { processorValidationError, type ProcessorExecutor } from './shared.js'
  *   "errors": [
  *     {
  *       "code": "PROCESSOR_VALIDATION_FAILED",
- *       "description": "value 不是有限数字，也不是可转换为有限数字的非空字符串时抛出。"
+ *       "description": "数字格式、大小预算或所选模式的精度检查失败。"
  *     }
  *   ],
  *   "config": [
@@ -85,14 +86,10 @@ import { processorValidationError, type ProcessorExecutor } from './shared.js'
  *   ]
  * }
  */
-export const numberCheckProcessor: ProcessorExecutor = ({ value, label }) => {
-  if (
-    typeof value !== 'number' && typeof value !== 'string'
-    || typeof value === 'number' && !Number.isFinite(value)
-    || typeof value === 'string' && (!value.trim() || !Number.isFinite(Number(value)))
-  ) {
-    processorValidationError('number_check', label, '不是合法数字。')
-  }
-
-  return value
+export const numberCheckProcessor: ProcessorExecutor = ({ value, params, label }) => {
+  let mode: ReturnType<typeof numberCheckMode>
+  try { mode = numberCheckMode(params) }
+  catch (error) { return processorConfigError('number_check', (error as Error).message) }
+  try { return mode === 'json-safe' ? checkJsonNumber(value) : checkFiniteNumber(value) }
+  catch (error) { return processorValidationError('number_check', label, (error as Error).message) }
 }

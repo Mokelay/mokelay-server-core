@@ -2,10 +2,14 @@ import { mokelayError } from '../mokelay-error.js'
 import { type BlockExecutionContext } from '../orchestration-schema.js'
 
 export type ProcessorExecutorInput = {
+  /** Trusted host limits, never populated from processor params. */
+  limits?: Readonly<{maxItems?: number}>
   value: unknown
   params: unknown[]
   label: string
   context?: BlockExecutionContext
+  execution?: import('../execution-context.js').ExecutionContext
+  schemaVersion?: 2
 }
 
 export type ProcessorExecutor = (input: ProcessorExecutorInput) => unknown | Promise<unknown>

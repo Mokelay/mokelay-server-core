@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto'
+import { randomInt, randomBytes, randomUUID } from 'node:crypto'
 import { type BlockExecutor } from '../orchestration-schema.js'
 import { mokelayError } from '../mokelay-error.js'
 import { isRecord } from './shared.js'
@@ -68,6 +68,9 @@ function normalizeInputs(inputs: Record<string, unknown>) {
  *   "category": "utility",
  *   "description": "按前缀、长度和字符表生成短随机字符串，适合在 API 编排里生成临时 ID 或 schema 名。",
  *   "inputs": [
+ *     { "key": "format", "type": "short|uuid|token", "required": false, "defaultValue": "short", "description": "短标识、UUID v4 或安全令牌。" },
+ *     { "key": "bytes", "type": "number", "required": false, "defaultValue": 32, "description": "令牌熵为 16–128 个随机字节。" },
+ *     { "key": "encoding", "type": "hex|base64url", "required": false, "defaultValue": "base64url", "description": "安全令牌编码。" },
  *     { "key": "prefix", "type": "string", "required": false, "defaultValue": "", "description": "随机 ID 前缀。" },
  *     { "key": "length", "type": "number", "required": false, "defaultValue": 6, "description": "随机部分长度，最大 32。" },
  *     { "key": "alphabet", "type": "string", "required": false, "defaultValue": "abcdefghijklmnopqrstuvwxyz0123456789", "description": "随机字符表。" },
@@ -92,6 +95,17 @@ export const executeRandomIdBlock: BlockExecutor = async ({ inputs }) => {
   if (!isRecord(inputs)) {
     throw mokelayError('BLOCK_RANDOM_ID_INVALID', 'inputs 必须是对象。', 400)
   }
+
+  if (inputs.format === 'uuid') return { value: randomUUID() }
+  if (inputs.format === 'token') {
+    const bytes = inputs.bytes ?? 32
+    const encoding = inputs.encoding ?? 'base64url'
+    if (!Number.isInteger(bytes) || Number(bytes) < 16 || Number(bytes) > 128 || !['hex', 'base64url'].includes(String(encoding))) {
+      throw mokelayError('BLOCK_RANDOM_ID_INVALID', 'token 需要 16–128 字节熵及 hex/base64url 编码。', 400)
+    }
+    return { value: randomBytes(Number(bytes)).toString(encoding as 'hex' | 'base64url') }
+  }
+  if (inputs.format !== undefined && inputs.format !== 'short') throw mokelayError('BLOCK_RANDOM_ID_INVALID', '未知随机 ID 格式。', 400)
 
   const normalized = normalizeInputs(inputs)
   const randomPart = Array.from({ length: normalized.length }, () => normalized.alphabet[randomInt(normalized.alphabet.length)]!).join('')
